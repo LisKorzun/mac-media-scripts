@@ -1,7 +1,9 @@
 #!/usr/bin/env bash
 # Flatten season folders into one folder.
-# "01. Title.ext" or "Show.S01E01.Title….ext" → "S01E01 · Title.ext".
-# No episode title → "S01E01.ext".
+# "01. Title.ext", "01 серия.ext", "Show_001.ext" or "Show.S01E01.Title….ext"
+# → "S01E01 · Title.ext". No episode title → "S01E01.ext".
+# If any episode has a title, ask whether to keep titles. Enter drops them.
+# Files in the show folder itself are season 1, unless the folder name has a season.
 set -euo pipefail
 
 C_RESET=$'\033[0m'
@@ -53,6 +55,18 @@ X_RE = re.compile(
     re.I,
 )
 LEAD_RE = re.compile(r"^(\d+)\.\s*(.*)$")
+# "01 серия", "01 серия. Пилот", "Серия 01"
+SERIYA_HEAD_RE = re.compile(
+    r"^(\d{1,3})\s*[._-]?\s*сери[яи](?:\s*[.:_-]+\s*|\s+|$)(.*)$",
+    re.I,
+)
+SERIYA_TAIL_RE = re.compile(
+    r"^сери[яи]\s*[._-]?\s*(\d{1,3})(?:\s*[.:_-]+\s*|\s+|$)(.*)$",
+    re.I,
+)
+# "Интерны_001", "Show.01", "Show 001"
+SHOW_NUM_RE = re.compile(r"^.+[ ._-](\d{1,3})$")
+RESOLUTIONS = {480, 576, 720, 1080, 2160}
 # Words that end the episode title in a scene name (1080p, WEB-DL, AMZN, …).
 RELEASE_RE = re.compile(
     r"^(?:"
@@ -107,25 +121,47 @@ def dest_name(season, episode, episode2, title, ext):
     return name + ext
 
 
-def parse_episode(fn, folder_season):
+def parse_episode(fn, folder_season, scene=True):
     stem, ext = os.path.splitext(fn)
     if ext.lower() not in EXTS:
         return None
-    m = CODE_RE.search(stem)
-    if m:
-        episode2 = int(m.group(3)) if m.group(3) else None
-        title = scene_title(stem[m.end():])
-        return int(m.group(1)), int(m.group(2)), episode2, title, ext
-    m = X_RE.search(stem)
-    if m:
-        title = scene_title(stem[m.end():])
-        return int(m.group(1)), int(m.group(2)), None, title, ext
+    if scene:
+        m = CODE_RE.search(stem)
+        if m:
+            episode2 = int(m.group(3)) if m.group(3) else None
+            title = scene_title(stem[m.end():])
+            return int(m.group(1)), int(m.group(2)), episode2, title, ext
+        m = X_RE.search(stem)
+        if m:
+            title = scene_title(stem[m.end():])
+            return int(m.group(1)), int(m.group(2)), None, title, ext
     if folder_season is None:
         return None
     m = LEAD_RE.match(stem)
-    if not m:
-        return None
-    return folder_season, int(m.group(1)), None, m.group(2).strip(), ext
+    if m:
+        return folder_season, int(m.group(1)), None, m.group(2).strip(), ext
+    m = SERIYA_HEAD_RE.match(stem) or SERIYA_TAIL_RE.match(stem)
+    if m:
+        title = (m.group(2) or "").strip(" ._-")
+        if title:
+            title = scene_title(title)
+        return folder_season, int(m.group(1)), None, title, ext
+    m = SHOW_NUM_RE.match(stem)
+    if m:
+        episode = int(m.group(1))
+        if episode not in RESOLUTIONS:
+            return folder_season, episode, None, "", ext
+    return None
+
+
+def add_file(rows, skipped, src, fn, season, scene=True):
+    parsed = parse_episode(fn, season, scene=scene)
+    if not parsed:
+        skipped.append(src)
+        return
+    file_season, episode, episode2, title, ext = parsed
+    dest = dest_name(file_season, episode, episode2, title, ext)
+    rows.append((file_season, episode, src, dest))
 
 
 def collect(show):
@@ -139,24 +175,25 @@ def collect(show):
         if name.startswith("."):
             continue
         path = os.path.join(show, name)
-        if not os.path.isdir(path):
+        if os.path.isdir(path):
+            season = season_number(name)
+            if season is None:
+                continue
+            for fn in sorted(os.listdir(path)):
+                if fn.startswith("."):
+                    continue
+                src = os.path.join(path, fn)
+                if not os.path.isfile(src):
+                    continue
+                add_file(rows, skipped, src, fn, season)
             continue
-        season = season_number(name)
-        if season is None:
+        if not os.path.isfile(path):
             continue
-        for fn in sorted(os.listdir(path)):
-            if fn.startswith("."):
-                continue
-            src = os.path.join(path, fn)
-            if not os.path.isfile(src):
-                continue
-            parsed = parse_episode(fn, season)
-            if not parsed:
-                skipped.append(src)
-                continue
-            file_season, episode, episode2, title, ext = parsed
-            dest = dest_name(file_season, episode, episode2, title, ext)
-            rows.append((file_season, episode, src, dest))
+        if os.path.splitext(name)[1].lower() not in EXTS:
+            continue
+        # Already packed "S01E01 · Title" stays; short names in the show folder are season 1.
+        root_season = season_number(os.path.basename(os.path.abspath(show))) or 1
+        add_file(rows, skipped, path, name, root_season, scene=False)
     rows.sort()
     return rows, skipped
 
@@ -179,6 +216,7 @@ def self_test():
         return dest_name(*got)
 
     assert one("s01", "01. Пилот.mkv") == "S01E01 · Пилот.mkv"
+    assert one("s01", "01. [DVDRemux 576p].mkv") == "S01E01 · [DVDRemux 576p].mkv"
     assert one("Season 2", "03. Title.mkv") == "S02E03 · Title.mkv"
     assert one("s01", "01. Часть 1. Вступление.mkv") == "S01E01 · Часть 1. Вступление.mkv"
     long = "Desperate.Housewives.S01E12.Every.Day.a.Little.Death.1080p.AMZN.WEB-DL.Rus.Eng_BenderBEST.mkv"
@@ -191,6 +229,14 @@ def self_test():
     assert one("s01", "Show.S01E01.mkv") == "S01E01.mkv"
     assert parse_episode("readme.txt", 1) is None
     assert parse_episode("01.mkv", 1) is None
+    assert one("01 сезон", "Интерны_001.avi") == "S01E01.avi"
+    assert one("01 сезон", "Интерны_020.avi") == "S01E20.avi"
+    assert parse_episode("01 серия.mkv", 1) == (1, 1, None, "", ".mkv")
+    assert dest_name(*parse_episode("01 серия.mkv", 1)) == "S01E01.mkv"
+    assert dest_name(*parse_episode("Серия 02.mkv", 1)) == "S01E02.mkv"
+    assert dest_name(*parse_episode("03 серия. Пилот.mkv", 1)) == "S01E03 · Пилот.mkv"
+    assert parse_episode("S01E01 · Pilot.mp4", 1, scene=False) is None
+    assert parse_episode("Show.1080.mkv", 1) is None
 
     import tempfile, shutil
     root = tempfile.mkdtemp()
@@ -210,6 +256,30 @@ def self_test():
             "S02E04 · Финал.mkv",
         ], dests
         assert skipped == []
+
+        interns = os.path.join(root, "Интерны DVDRip")
+        season = os.path.join(interns, "01 сезон")
+        os.makedirs(season)
+        open(os.path.join(season, "Интерны_001.avi"), "w").close()
+        open(os.path.join(season, "Интерны_002.avi"), "w").close()
+        rows, skipped = collect(interns)
+        dests = [row[3] for row in rows]
+        assert dests == ["S01E01.avi", "S01E02.avi"], dests
+        assert skipped == []
+
+        police = os.path.join(root, "Полицейский")
+        os.makedirs(police)
+        open(os.path.join(police, "01 серия.mkv"), "w").close()
+        open(os.path.join(police, "02 серия.mkv"), "w").close()
+        packed = os.path.join(root, "Apple")
+        os.makedirs(packed)
+        open(os.path.join(packed, "S01E01 · Pilot.mp4"), "w").close()
+        rows, skipped = collect(police)
+        dests = [row[3] for row in rows]
+        assert dests == ["S01E01.mkv", "S01E02.mkv"], dests
+        assert skipped == []
+        rows, skipped = collect(packed)
+        assert rows == []
     finally:
         shutil.rmtree(root)
     print("ok")
@@ -257,7 +327,7 @@ else
   done
   if [[ ${#picks[@]} -eq 0 ]]; then
     echo "No season folders here."
-    echo "cd into the show folder (s01 or Show.S01 inside) or into its parent, then run pack-show."
+    echo "cd into the show folder (s01, 01 сезон, or episodes like 01 серия) or into its parent, then run pack-show."
     exit 1
   fi
   banner "Shows with season folders:"
@@ -287,8 +357,81 @@ plan_show "$show" >"$plan" 2>"$skips"
 rc=$?
 set -e
 if [[ "$rc" -ne 0 ]]; then
-  echo "No episodes matched (need a season folder and files like 01. Title.mkv or Show.S01E01.Title.mkv)."
+  echo "No episodes matched (need files like 01. Title.mkv, 01 серия.mkv, Show_001.avi, or Show.S01E01.Title.mkv)."
   exit 1
+fi
+
+# Ask whenever a packed name has a title. It may be a real episode name
+# or leftover release text such as "Праздники.S04.2026.WEB-DL 1080p.Files-x".
+episode_titles=$(python3 - "$plan" <<'PY'
+import re, sys
+
+DEST_RE = re.compile(r"^(S\d{2}E\d{2}(?:E\d{2})?)(?: · (.+))?(\.[^.]+)$")
+seen = []
+with open(sys.argv[1], encoding="utf-8") as fh:
+    for line in fh:
+        parts = line.rstrip("\n").split("\t")
+        if len(parts) < 5:
+            continue
+        m = DEST_RE.match(parts[4])
+        title = m.group(2) if m and m.group(2) else ""
+        if title and title not in seen:
+            seen.append(title)
+for title in seen:
+    sys.stdout.write(title + "\n")
+PY
+)
+
+if [[ -n "$episode_titles" ]]; then
+  title_count=$(printf "%s\n" "$episode_titles" | grep -c .)
+  if [[ "$title_count" -eq 1 ]]; then
+    banner "Title on every episode:"
+    echo "  $episode_titles"
+  else
+    banner "Episode titles:"
+    shown=0
+    while IFS= read -r title; do
+      [[ -z "$title" ]] && continue
+      shown=$((shown + 1))
+      echo "  $title"
+      if [[ "$shown" -ge 5 && "$title_count" -gt 5 ]]; then
+        echo "${C_MUTED}  … and $((title_count - 5)) more${C_RESET}"
+        break
+      fi
+    done <<<"$episode_titles"
+  fi
+  echo "${C_MUTED}Enter drops the title. Files will be named SxxExx, without the title.${C_RESET}"
+  echo "${C_HEAD}${SEP}${C_RESET}"
+  printf "${C_PROMPT}Keep episode titles? [y/N]:${C_RESET} "
+  read -r keep_title
+  case "${keep_title:-N}" in
+    y|Y)
+      picked "Titles kept"
+      ;;
+    *)
+      python3 - "$plan" <<'PY'
+import re, sys
+
+DEST_RE = re.compile(r"^(S\d{2}E\d{2}(?:E\d{2})?) · .+(\.[^.]+)$")
+path = sys.argv[1]
+rows = []
+with open(path, encoding="utf-8") as fh:
+    for line in fh:
+        raw = line.rstrip("\n")
+        if not raw:
+            continue
+        parts = raw.split("\t")
+        if len(parts) >= 5:
+            m = DEST_RE.match(parts[4])
+            if m:
+                parts[4] = m.group(1) + m.group(2)
+        rows.append("\t".join(parts))
+with open(path, "w", encoding="utf-8") as fh:
+    fh.write("\n".join(rows) + ("\n" if rows else ""))
+PY
+      picked "Titles dropped"
+      ;;
+  esac
 fi
 
 parent=$(cd "$show/.." && pwd)
